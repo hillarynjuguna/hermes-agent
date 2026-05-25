@@ -709,6 +709,10 @@ if _config_path.exists():
                 os.environ["HERMES_MAX_ITERATIONS"] = str(_agent_cfg["max_turns"])
             if "gateway_timeout" in _agent_cfg:
                 os.environ["HERMES_AGENT_TIMEOUT"] = str(_agent_cfg["gateway_timeout"])
+            if "turn_timeout_seconds" in _agent_cfg:
+                os.environ["HERMES_TURN_TIMEOUT"] = str(_agent_cfg["turn_timeout_seconds"])
+            if "turn_timeout_seconds" in _agent_cfg:
+                os.environ["HERMES_TURN_TIMEOUT"] = str(_agent_cfg["turn_timeout_seconds"])
             if "gateway_timeout_warning" in _agent_cfg:
                 os.environ["HERMES_AGENT_TIMEOUT_WARNING"] = str(_agent_cfg["gateway_timeout_warning"])
             if "gateway_notify_interval" in _agent_cfg:
@@ -1517,6 +1521,34 @@ class GatewayRunner:
         # Track platforms that failed to connect for background reconnection.
         # Key: Platform enum, Value: {"config": platform_config, "attempts": int, "next_retry": float}
         self._failed_platforms: Dict[Platform, Dict[str, Any]] = {}
+
+        # Optional WebSocket publisher — mirrors turn events to the PWA dashboard.
+        # Enabled when HERMES_WS_PUB_URL is set (e.g. ws://localhost:5173/api/pub).
+        # Uses existing WsPublisherTransport: fire-and-forget, daemon thread, silent
+        # on failure so the agent loop is never blocked.
+        self._ws_publisher = None
+        _pub_url = os.environ.get("HERMES_WS_PUB_URL", "").strip()
+        if _pub_url:
+            try:
+                from tui_gateway.event_publisher import WsPublisherTransport
+                self._ws_publisher = WsPublisherTransport(_pub_url)
+                logger.info("WsPublisher connected: %s", _pub_url)
+            except Exception as _pub_err:
+                logger.debug("WsPublisher init failed (non-fatal): %s", _pub_err)
+
+        # Optional WebSocket publisher — mirrors turn events to the PWA dashboard.
+        # Enabled when HERMES_WS_PUB_URL is set (e.g. ws://localhost:5173/api/pub).
+        # Uses existing WsPublisherTransport: fire-and-forget, daemon thread, silent
+        # on failure so the agent loop is never blocked.
+        self._ws_publisher = None
+        _pub_url = os.environ.get("HERMES_WS_PUB_URL", "").strip()
+        if _pub_url:
+            try:
+                from tui_gateway.event_publisher import WsPublisherTransport
+                self._ws_publisher = WsPublisherTransport(_pub_url)
+                logger.info("WsPublisher connected: %s", _pub_url)
+            except Exception as _pub_err:
+                logger.debug("WsPublisher init failed (non-fatal): %s", _pub_err)
 
         # Track pending /update prompt responses per session.
         # Key: session_key, Value: True when a prompt is waiting for user input.
@@ -7821,6 +7853,29 @@ class GatewayRunner:
                 pass
         return source
 
+    def _emit_turn_event(self, event_type: str, session_key: str, source, **kwargs) -> None:
+        """Fire-and-forget: publish a turn lifecycle event to the WS publisher.
+
+        Silently no-ops when no publisher is configured or when the publisher
+        has died. Never raises — must not affect the agent turn.
+        """
+        if self._ws_publisher is None:
+            return
+        try:
+            import time as _time
+            payload = {
+                "type": event_type,
+                "session_key": session_key,
+                "platform": source.platform.value if hasattr(source.platform, "value") else str(source.platform),
+                "user_id": source.user_id,
+                "chat_id": source.chat_id,
+                "ts": _time.time(),
+            }
+            payload.update(kwargs)
+            self._ws_publisher.write(payload)
+        except Exception as _pub_err:
+            logger.debug("_emit_turn_event failed (non-fatal): %s", _pub_err)
+
     async def _handle_message_with_agent(self, event, source, _quick_key: str, run_generation: int):
         """Inner handler that runs under the _running_agents sentinel guard."""
         _msg_start_time = time.time()
@@ -7830,6 +7885,19 @@ class GatewayRunner:
             "inbound message: platform=%s user=%s chat=%s msg=%r",
             _platform_name, source.user_name or source.user_id or "unknown",
             source.chat_id or "unknown", _msg_preview,
+        )
+
+        # ── PWA telemetry: message.received ──────────────────────────────
+        # Emitted before session lookup so the PWA sees every inbound message
+        # regardless of whether it starts a new session or resumes an old one.
+        # session_key is not yet known; will be set after get_or_create_session.
+        _turn_session_key_ref: list = [None]  # populated below after session lookup
+        self._emit_turn_event(
+            "message.received",
+            session_key=f"{_platform_name}:{source.chat_id}",  # pre-session best-effort
+            source=source,
+            content_preview=_msg_preview,
+            message_type=str(getattr(event, "message_type", "text")),
         )
 
         # Get or create session
@@ -7851,6 +7919,22 @@ class GatewayRunner:
         session_entry = self.session_store.get_or_create_session(source)
         session_key = session_entry.session_key
         self._cache_session_source(session_key, source)
+        # Update pre-session event key and emit agent.turn.started
+        _turn_session_key_ref[0] = session_key
+        self._emit_turn_event(
+            "agent.turn.started",
+            session_key=session_key,
+            source=source,
+            session_id=session_entry.session_id,
+        )
+        # Update pre-session event key and emit agent.turn.started
+        _turn_session_key_ref[0] = session_key
+        self._emit_turn_event(
+            "agent.turn.started",
+            session_key=session_key,
+            source=source,
+            session_id=session_entry.session_id,
+        )
         if self._is_telegram_topic_lane(source):
             try:
                 binding = self._session_db.get_telegram_topic_binding(
@@ -8482,6 +8566,19 @@ class GatewayRunner:
                 _response_time, _api_calls, _resp_len,
             )
 
+            # ── PWA telemetry: agent.turn.completed ─────────────────────────
+            self._emit_turn_event(
+                "agent.turn.completed",
+                session_key=session_key or "",
+                source=source,
+                session_id=session_entry.session_id,
+                exit_reason=agent_result.get("exit_reason", "complete"),
+                api_calls=_api_calls,
+                duration_secs=round(_response_time, 2),
+                response_chars=_resp_len,
+                failed=bool(agent_result.get("failed")),
+            )
+
             # Successful turn — clear any stuck-loop counter for this session.
             # This ensures the counter only accumulates across CONSECUTIVE
             # restarts where the session was active (never completed).
@@ -8812,6 +8909,15 @@ class GatewayRunner:
             except Exception:
                 pass
             logger.exception("Agent error in session %s", session_key)
+            # ── PWA telemetry: agent.turn.error ─────────────────────────────
+            self._emit_turn_event(
+                "agent.turn.error",
+                session_key=session_key or "",
+                source=source,
+                session_id=getattr(session_entry, "session_id", "") if "session_entry" in dir() else "",
+                error_type=type(e).__name__,
+                exit_reason="exception",
+            )
             error_type = type(e).__name__
             error_detail = str(e)[:300] if str(e) else "no details available"
             status_hint = ""
@@ -17115,9 +17221,18 @@ class GatewayRunner:
             _agent_warning_raw = _float_env("HERMES_AGENT_TIMEOUT_WARNING", 900)
             _agent_warning = _agent_warning_raw if _agent_warning_raw > 0 else None
             _warning_fired = False
-            _executor_task = asyncio.ensure_future(
-                self._run_in_executor_with_context(run_sync)
-            )
+            # Wall-clock turn timeout (distinct from HERMES_AGENT_TIMEOUT which
+            # is inactivity-based).  Prevents a single turn from running forever
+            # when, e.g., a tool hangs without firing the activity heartbeat.
+            # Config: agent.turn_timeout_seconds in config.yaml (default 600).
+            # Set to 0 to disable.  Always >= HERMES_AGENT_TIMEOUT when both set.
+            _turn_timeout_raw = _float_env("HERMES_TURN_TIMEOUT", 600)
+            _turn_timeout = _turn_timeout_raw if _turn_timeout_raw > 0 else None
+
+            _executor_coro = self._run_in_executor_with_context(run_sync)
+            if _turn_timeout is not None:
+                _executor_coro = asyncio.wait_for(_executor_coro, timeout=_turn_timeout)
+            _executor_task = asyncio.ensure_future(_executor_coro)
 
             _inactivity_timeout = False
             _POLL_INTERVAL = 5.0
@@ -17241,6 +17356,17 @@ class GatewayRunner:
                 if _timed_out_agent and hasattr(_timed_out_agent, "interrupt"):
                     _timed_out_agent.interrupt(_INTERRUPT_REASON_TIMEOUT)
 
+                # ── PWA telemetry: agent.turn.error (inactivity) ────────────
+                self._emit_turn_event(
+                    "agent.turn.error",
+                    session_key=session_key or "",
+                    source=source,
+                    session_id=session_entry.session_id if "session_entry" in dir() else "",
+                    error_type="InactivityTimeout",
+                    exit_reason="inactivity_timeout",
+                    timeout_secs=int(_agent_timeout),
+                )
+
                 _timeout_mins = int(_agent_timeout // 60) or 1
 
                 # Construct a user-facing message with diagnostic context.
@@ -17274,6 +17400,46 @@ class GatewayRunner:
                     "history_offset": 0,
                     "failed": True,
                 }
+
+            # ── Wall-clock turn timeout (asyncio.wait_for) ──────────────────
+            # If _turn_timeout fired, _executor_task holds a TimeoutError.
+            # The inactivity poll loop exited normally (done=True), so we
+            # detect it here rather than in a separate except clause.
+            if (
+                _executor_task.done()
+                and not _executor_task.cancelled()
+                and _executor_task.exception() is not None
+                and isinstance(_executor_task.exception(), asyncio.TimeoutError)
+            ):
+                _t = int(_turn_timeout_raw)
+                _wall_agent = agent_holder[0]
+                if _wall_agent is not None:
+                    try:
+                        _wall_agent.interrupt()
+                    except Exception:
+                        pass
+                response = {
+                    "final_response": (
+                        f"⏱️ Turn cancelled after {_t}s wall-clock limit. "
+                        "Break your request into smaller steps or increase "
+                        "`agent.turn_timeout_seconds` in config.yaml."
+                    ),
+                    "messages": result_holder[0].get("messages", []) if result_holder[0] else [],
+                    "api_calls": 0, "tools": [], "history_offset": 0, "failed": True,
+                }
+                self._emit_turn_event(
+                    "agent.turn.error",
+                    session_key=session_key or "",
+                    source=source,
+                    session_id=session_entry.session_id if "session_entry" in dir() else "",
+                    error_type="TimeoutError",
+                    exit_reason="turn_timeout",
+                    timeout_secs=_t,
+                )
+                logger.warning(
+                    "Wall-clock turn timeout (%ss) for session %s",
+                    _t, session_key or "",
+                )
 
             # Track fallback model state: if the agent switched to a
             # fallback model during this run, persist it so /model shows

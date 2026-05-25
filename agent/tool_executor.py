@@ -48,6 +48,39 @@ from tools.tool_result_storage import (
     maybe_persist_tool_result,
     enforce_turn_budget,
 )
+from tools.budget_config import DEFAULT_RESULT_SIZE_CHARS as _MAX_TOOL_RESULT_CHARS
+
+
+def _cap_tool_result_for_context(result: str, tool_name: str) -> str:
+    """Hard cap on string tool results before they enter messages[].
+
+    Layer-2 persistence (maybe_persist_tool_result) already handles most
+    oversized results, but it can be skipped when no sandbox env is
+    available (MCP tools, background tasks, Docker-less local runs).
+    This is the final safety net: cap at DEFAULT_RESULT_SIZE_CHARS and
+    append a truncation notice so the model knows output was cut.
+    Multimodal dicts pass through unchanged.
+    """
+    if not isinstance(result, str):
+        return result
+    if len(result) <= _MAX_TOOL_RESULT_CHARS:
+        return result
+    cap = _MAX_TOOL_RESULT_CHARS
+    truncated = result[:cap]
+    # Snap to last newline so we don't cut mid-line
+    last_nl = truncated.rfind("\n")
+    if last_nl > cap // 2:
+        truncated = truncated[:last_nl + 1]
+    notice = (
+        f"\n\n[OUTPUT TRUNCATED: result was {len(result):,} chars, "
+        f"capped at {cap:,}. Full output was not saved to sandbox. "
+        f"Use read_file with offset/limit to access the full content.]"
+    )
+    logging.warning(
+        "tool %s result capped: %d -> %d chars (no sandbox write)",
+        tool_name, len(result), len(truncated),
+    )
+    return truncated + notice
 
 logger = logging.getLogger(__name__)
 
@@ -442,6 +475,7 @@ def execute_tool_calls_concurrent(agent, assistant_message, messages: list, effe
         # Text-only servers get a string-safe fallback here so a rejected
         # image tool result never poisons canonical session history.
         # String results pass through unchanged.
+        function_result = _cap_tool_result_for_context(function_result, name)
         _tool_content = agent._tool_result_content_for_active_model(name, function_result)
         messages.append(make_tool_result_message(name, _tool_content, tc.id))
 
@@ -857,6 +891,7 @@ def execute_tool_calls_sequential(agent, assistant_message, messages: list, effe
 
         # Unwrap _multimodal dicts to an OpenAI-style content list
         # (see parallel path for rationale). String results pass through.
+        function_result = _cap_tool_result_for_context(function_result, function_name)
         _tool_content = agent._tool_result_content_for_active_model(function_name, function_result)
         messages.append(make_tool_result_message(function_name, _tool_content, tool_call.id))
 

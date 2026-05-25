@@ -193,6 +193,103 @@ def run_conversation(
     stream_callback: Optional[callable] = None,
     persist_user_message: Optional[str] = None,
 ) -> Dict[str, Any]:
+    """Wrapper that applies the Two-Phase Tool Router and delegates to inner loop."""
+    _original_tools = getattr(agent, "tools", None)
+
+    if _original_tools and getattr(agent, "_use_tool_router", True):
+        try:
+            from agent.tool_router import build_dynamic_router
+            if not hasattr(agent, "_tool_router"):
+                agent._tool_router = build_dynamic_router(_original_tools)
+
+            _router = agent._tool_router
+            _route_text = user_message or ""
+            if conversation_history and len(conversation_history) > 0 and conversation_history[-1].get("role") == "assistant":
+                _route_text += "\n" + str(conversation_history[-1].get("content", ""))
+
+            _decision = _router.route_for_message(_route_text)
+            logger.debug(
+                "tool-router: intent=%s servers=%s",
+                _decision.intent,
+                ",".join(_decision.selected_servers) or "<none>",
+            )
+
+            # For GENERAL intent: send zero tools so the model responds with plain text.
+            # Llama on Groq uses XML-format tool calls when tools are present, which
+            # Groq's own validator then rejects. Zero tools forces a clean text reply.
+            if _decision.intent == "general":
+                _filtered_tools = []
+            else:
+                _filtered_tools = []
+                _filesystem_tools = {
+                    "read_file", "write_file", "patch", "search_files", "terminal", "execute_code", "process"
+                }
+                _browser_web_tools = {
+                    "web_search", "web_extract", "browser_navigate", "browser_snapshot", "browser_click",
+                    "browser_type", "browser_scroll", "browser_back", "browser_press", "browser_get_images",
+                    "browser_vision", "browser_console", "vision_analyze", "video_analyze"
+                }
+                _heavy_agent_tools = {
+                    "delegate_task", "mixture_of_agents", "session_search", "skill_manage",
+                    "skill_view", "skills_list", "todo", "text_to_speech"
+                }
+
+                for _t in _original_tools:
+                    _name = _t.get("function", {}).get("name", "")
+
+                    # 1. MCP Tool Filtering
+                    if _name.startswith("mcp_"):
+                        _parts = _name.split("_", 2)
+                        if len(_parts) >= 3 and _parts[1] not in _decision.selected_servers:
+                            continue
+
+                    # 2. Core/Local Tool Filtering
+                    else:
+                        if _decision.intent in ("coding", "filesystem", "github"):
+                            if _name in _browser_web_tools:
+                                continue
+                        elif _decision.intent in ("web", "automation"):
+                            if _name in _filesystem_tools:
+                                continue
+                        elif _decision.intent == "memory":
+                            if _name in _filesystem_tools or _name in _browser_web_tools or _name in _heavy_agent_tools:
+                                continue
+
+                    _filtered_tools.append(_t)
+
+            agent.tools = _filtered_tools
+            logger.debug("tool-router: filtered to %d tools", len(agent.tools))
+
+            if agent._cached_system_prompt:
+                agent._cached_system_prompt = _router.render_system_tool_section(
+                    agent._cached_system_prompt, intent=_decision.intent
+                )
+            elif system_message:
+                system_message = _router.render_system_tool_section(
+                    system_message, intent=_decision.intent
+                )
+        except Exception as _exc:
+            logger.warning("Tool routing failed, using full tool set: %s", _exc)
+    
+    try:
+        return _run_conversation_inner(
+            agent, user_message, system_message, conversation_history,
+            task_id, stream_callback, persist_user_message
+        )
+    finally:
+        if _original_tools is not None:
+            agent.tools = _original_tools
+
+
+def _run_conversation_inner(
+    agent,
+    user_message: str,
+    system_message: str = None,
+    conversation_history: List[Dict[str, Any]] = None,
+    task_id: str = None,
+    stream_callback: Optional[callable] = None,
+    persist_user_message: Optional[str] = None,
+) -> Dict[str, Any]:
     """
     Run a complete conversation with tool calling until completion.
 
